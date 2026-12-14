@@ -10,7 +10,7 @@ anyhow = "1"
 color_quant = "1.1"
 gif = "0.13"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
-image = { version = "0.25", default-features = false, features = ["gif", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["gif", "png", "webp", "jpeg"] }
 png = "0.17"
 rayon = "1"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }

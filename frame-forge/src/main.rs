@@ -3,7 +3,7 @@
 mod codec;
 mod ops;
 
-use codec::{AnimFrame, Format, SaveOptions};
+use codec::{AnimFrame, ApngLevel, Format, SaveOptions};
 use eframe::egui;
 use ops::Filter;
 use rayon::prelude::*;
@@ -16,7 +16,23 @@ const THUMB_H: f32 = 84.0;
 
 enum Msg {
     Loaded(Result<(PathBuf, Vec<AnimFrame>), String>),
-    Saved(Result<PathBuf, String>),
+    Saved(Result<(PathBuf, u64), String>),
+    Info(Result<String, String>),
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
 }
 
 struct App {
@@ -243,7 +259,8 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let res = codec::save(&path, &frames, &opts)
-                .map(|_| path)
+                .and_then(|_| Ok(std::fs::metadata(&path)?.len()))
+                .map(|len| (path, len))
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Saved(res));
             ctx.request_repaint();
@@ -272,8 +289,10 @@ impl App {
                     self.after_change();
                 }
                 Msg::Loaded(Err(e)) => self.status = format!("Failed to open: {e}"),
-                Msg::Saved(Ok(p)) => {
-                    self.status = format!("Saved {}", p.display());
+                Msg::Info(Ok(m)) => self.status = m,
+                Msg::Info(Err(e)) => self.status = format!("Export failed: {e}"),
+                Msg::Saved(Ok((p, len))) => {
+                    self.status = format!("Saved {} — {}", p.display(), human_size(len));
                     if let Some(f) = Format::from_path(&p) {
                         self.export.format = f;
                     }
@@ -283,6 +302,74 @@ impl App {
                 Msg::Saved(Err(e)) => self.status = format!("Failed to save: {e}"),
             }
         }
+    }
+
+    fn frame_stem(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "animation".into())
+    }
+
+    /// Save a single frame as a still image (PNG, lossless WebP, JPEG or GIF).
+    fn save_frame_dialog(&mut self, idx: usize) {
+        let Some(fr) = self.frames.get(idx) else { return };
+        let img = fr.img.clone();
+        let mut dlg = rfd::FileDialog::new()
+            .add_filter("PNG", &["png"])
+            .add_filter("WebP (lossless)", &["webp"])
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .add_filter("GIF", &["gif"])
+            .set_file_name(format!("{}-frame{:03}.png", self.frame_stem(), idx + 1));
+        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+            dlg = dlg.set_directory(dir);
+        }
+        if let Some(mut p) = dlg.save_file() {
+            if p.extension().is_none() {
+                p.set_extension("png");
+            }
+            self.status = match codec::save_still(&p, &img) {
+                Ok(len) => format!("Saved frame {} to {} — {}", idx + 1, p.display(), human_size(len)),
+                Err(e) => format!("Failed to save frame: {e:#}"),
+            };
+        }
+    }
+
+    /// Write the given frames as numbered PNG files into a folder chosen by the user.
+    fn export_sequence(&mut self, indices: Vec<usize>, ctx: &egui::Context) {
+        if indices.is_empty() {
+            return;
+        }
+        let Some(dir) = rfd::FileDialog::new().set_title("Choose a folder for the PNG files").pick_folder() else {
+            return;
+        };
+        let stem = self.frame_stem();
+        let items: Vec<(usize, std::sync::Arc<image::RgbaImage>)> = indices
+            .iter()
+            .filter_map(|&i| self.frames.get(i).map(|f| (i, f.img.clone())))
+            .collect();
+        self.busy = Some(format!("Exporting {} frame(s)…", items.len()));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> anyhow::Result<String> {
+                let mut total = 0u64;
+                for (i, img) in &items {
+                    let p = dir.join(format!("{stem}-frame{:03}.png", i + 1));
+                    total += codec::save_still(&p, img)?;
+                }
+                Ok(format!(
+                    "Exported {} frame(s) to {} — {}",
+                    items.len(),
+                    dir.display(),
+                    human_size(total)
+                ))
+            })()
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Info(res));
+            ctx.request_repaint();
+        });
     }
 
     // ---------- frame operations ----------
@@ -823,6 +910,8 @@ impl eframe::App for App {
         let mut clicks: Vec<(usize, egui::Modifiers)> = vec![];
         let mut ctx_delete = false;
         let mut ctx_dup = false;
+        let mut ctx_save: Option<usize> = None;
+        let mut ctx_seq = false;
         egui::TopBottomPanel::bottom("filmstrip")
             .resizable(false)
             .exact_height(THUMB_H + 52.0)
@@ -889,7 +978,18 @@ impl eframe::App for App {
                             if scroll && i == self.current {
                                 resp.scroll_to_me(Some(egui::Align::Center));
                             }
+                            let nsel = self.selection.len();
+                            let in_sel = self.selection.contains(&i);
                             resp.context_menu(|ui| {
+                                if ui.button("💾 Save this frame as image…").clicked() {
+                                    ctx_save = Some(i);
+                                    ui.close_menu();
+                                }
+                                if nsel > 1 && in_sel && ui.button(format!("Export {nsel} selected frames as PNG files…")).clicked() {
+                                    ctx_seq = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
                                 if ui.button("Delete").clicked() {
                                     ctx_delete = true;
                                     ui.close_menu();
@@ -906,6 +1006,13 @@ impl eframe::App for App {
         for (i, m) in clicks {
             self.select_click(i, m);
             self.playing = false;
+        }
+        if let Some(i) = ctx_save {
+            self.save_frame_dialog(i);
+        }
+        if ctx_seq {
+            let idx: Vec<usize> = self.selection.iter().copied().collect();
+            self.export_sequence(idx, ctx);
         }
         if ctx_delete {
             self.delete_targets();
@@ -1024,6 +1131,10 @@ impl App {
                 }
                 if ui.button("Duplicate").clicked() {
                     self.duplicate_targets();
+                }
+                if ui.button("💾 Save frame…").on_hover_text("Save the current frame as an image (also: right-click a frame)").clicked() {
+                    let c = self.current;
+                    self.save_frame_dialog(c);
                 }
                 if ui.button("◀ Move").clicked() {
                     self.move_targets(true);
@@ -1197,29 +1308,63 @@ impl App {
                 ui.add(egui::DragValue::new(&mut self.export.loops).range(0..=1000));
                 ui.label("(0 = forever)");
             });
+            ui.separator();
             match self.export.format {
                 Format::Gif => {
+                    ui.label("GIF mode");
+                    ui.radio_value(&mut self.export.gif_optimize, true, "Optimized — small files")
+                        .on_hover_text("Stores only the changed area of each frame and shares one palette.");
+                    ui.radio_value(&mut self.export.gif_optimize, false, "Classic — full frames, own palette each")
+                        .on_hover_text("The original method: best colours per frame, but files can be many times larger.");
+                    if self.export.gif_optimize {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Preset:");
+                            let presets: [(&str, u16, u8, i32); 4] = [
+                                ("Best", 255, 0, 1),
+                                ("Balanced", 192, 6, 10),
+                                ("Small", 128, 20, 10),
+                                ("Smallest", 64, 40, 20),
+                            ];
+                            for (name, colors, lossy, speed) in presets {
+                                if ui.button(name).clicked() {
+                                    self.export.gif_colors = colors;
+                                    self.export.gif_lossy = lossy;
+                                    self.export.gif_speed = speed;
+                                }
+                            }
+                        });
+                        ui.add(egui::Slider::new(&mut self.export.gif_colors, 8..=255).text("colors"))
+                            .on_hover_text("Fewer colours = smaller file, more banding.");
+                        ui.add(egui::Slider::new(&mut self.export.gif_lossy, 0..=100).text("lossy"))
+                            .on_hover_text("0 = off. Higher keeps more of the previous frame's pixels: much smaller files, more visible artefacts.");
+                    }
                     ui.add(
                         egui::Slider::new(&mut self.export.gif_speed, 1..=30)
-                            .text("quantiser speed")
+                            .text("palette speed")
                             .clamping(egui::SliderClamping::Always),
                     )
-                    .on_hover_text("1 = best colours / slowest, 30 = fastest / roughest");
-                    ui.checkbox(&mut self.export.gif_optimize, "Optimize size")
-                        .on_hover_text(
-                            "Stores only the changed area of each frame and shares one palette. \
-                             Typically 5–30× smaller. Untick for per-frame palettes (best colours, huge files).",
-                        );
+                    .on_hover_text("1 = best palette / slowest, 30 = fastest / roughest");
                     ui.label("GIF is limited to 256 colours and 1-bit transparency.");
                 }
                 Format::Apng => {
                     ui.label("Lossless, full colour and alpha.");
+                    egui::ComboBox::from_label("Compression")
+                        .selected_text(self.export.apng_level.label())
+                        .show_ui(ui, |ui| {
+                            for l in ApngLevel::ALL {
+                                ui.selectable_value(&mut self.export.apng_level, l, l.label());
+                            }
+                        });
                 }
                 Format::WebP => {
                     ui.checkbox(&mut self.export.webp_lossless, "Lossless");
                     if !self.export.webp_lossless {
-                        ui.add(egui::Slider::new(&mut self.export.webp_quality, 1.0..=100.0).text("quality"));
+                        ui.add(egui::Slider::new(&mut self.export.webp_quality, 1.0..=100.0).text("quality"))
+                            .on_hover_text("Lower = smaller file, more artefacts.");
                     }
+                    ui.add(egui::Slider::new(&mut self.export.webp_method, 0..=6).text("effort"))
+                        .on_hover_text("Higher = slower export, slightly smaller file.");
                 }
             }
             ui.add_space(4.0);

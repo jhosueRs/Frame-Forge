@@ -10,7 +10,12 @@ A fast, frame-by-frame editor for animated **GIF**, **APNG** and **WebP** images
 - **Timing:** per-frame / global delay, speed multiplier, total duration
 - **Transform:** resize (4 filters), crop, rotate 90°/180°, flip
 - **Color:** brightness, contrast, grayscale, sepia, invert (all frames or selected only)
-- **Export** to GIF, APNG or WebP (lossy/lossless), loop count, GIF quality
+- **Export** to GIF, APNG or WebP with loop count and quality/compression controls:
+  - GIF: *Optimized* (changed regions + shared palette, small files) or *Classic* (full frames, per-frame palettes); presets Best / Balanced / Small / Smallest, plus colour count, lossy level and palette speed
+  - APNG: lossless, with Fast / Balanced / Best compression
+  - WebP: lossless or lossy quality, plus encoder effort
+  - the saved file size is shown in the status bar
+- **Save a single frame** as PNG, lossless WebP, JPEG or GIF: right-click any frame (or use *Save frame…*). With several frames selected, right-click offers *Export N selected frames as PNG files…*
 - Unlimited-ish undo/redo (50 steps, memory-cheap)
 
 ## Shortcuts

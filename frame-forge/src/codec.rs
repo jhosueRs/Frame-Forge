@@ -68,6 +68,24 @@ impl Format {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApngLevel {
+    Fast,
+    Balanced,
+    Best,
+}
+
+impl ApngLevel {
+    pub const ALL: [ApngLevel; 3] = [ApngLevel::Fast, ApngLevel::Balanced, ApngLevel::Best];
+    pub fn label(self) -> &'static str {
+        match self {
+            ApngLevel::Fast => "Fast (larger file)",
+            ApngLevel::Balanced => "Balanced",
+            ApngLevel::Best => "Best (smallest, slowest)",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SaveOptions {
     pub format: Format,
@@ -79,7 +97,16 @@ pub struct SaveOptions {
     /// 0..=100
     pub webp_quality: f32,
     /// GIF: store only changed regions and share one palette (much smaller files).
+    /// When false, every frame is stored whole with its own palette (the original behaviour).
     pub gif_optimize: bool,
+    /// GIF (optimized mode): palette size, 8..=255.
+    pub gif_colors: u16,
+    /// GIF (optimized mode): pixels that moved less than this colour distance are kept
+    /// from the previous frame. 0 = off, up to 100.
+    pub gif_lossy: u8,
+    pub apng_level: ApngLevel,
+    /// WebP encoder effort 0 (fast) ..= 6 (slow, smaller).
+    pub webp_method: u8,
 }
 
 impl Default for SaveOptions {
@@ -91,6 +118,10 @@ impl Default for SaveOptions {
             webp_lossless: false,
             webp_quality: 85.0,
             gif_optimize: true,
+            gif_colors: 255,
+            gif_lossy: 0,
+            apng_level: ApngLevel::Best,
+            webp_method: 4,
         }
     }
 }
@@ -161,6 +192,29 @@ pub fn load(path: &Path) -> Result<Vec<AnimFrame>> {
     Ok(frames)
 }
 
+/// Save one frame as a still image; the format comes from the extension
+/// (png, webp [lossless], gif, jpg/jpeg). Returns the file size in bytes.
+pub fn save_still(path: &Path, img: &RgbaImage) -> Result<u64> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    if ext == "jpg" || ext == "jpeg" {
+        // JPEG has no alpha: flatten onto white.
+        let mut rgb = image::RgbImage::new(img.width(), img.height());
+        for (o, p) in rgb.pixels_mut().zip(img.pixels()) {
+            let a = p[3] as u32;
+            let mix = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
+            *o = image::Rgb([mix(p[0]), mix(p[1]), mix(p[2])]);
+        }
+        rgb.save_with_format(path, ImageFormat::Jpeg)?;
+    } else {
+        img.save(path)?;
+    }
+    Ok(std::fs::metadata(path)?.len())
+}
+
 pub fn save(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> Result<()> {
     if frames.is_empty() {
         bail!("nothing to save");
@@ -209,10 +263,9 @@ fn save_gif_simple(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> Res
     Ok(())
 }
 
-const TRANSPARENT: u8 = 255;
-
-/// One shared 255-colour palette (index 255 = transparent); each frame after the
-/// first only stores the rectangle that changed, like a hand-optimised GIF.
+/// One shared palette; each frame after the first only stores the rectangle that changed,
+/// like a hand-optimised GIF. The transparent index sits right after the real colours so
+/// small palettes really do give smaller LZW codes.
 fn save_gif_optimized(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> Result<()> {
     use rayon::prelude::*;
     let (w, h) = frames[0].img.dimensions();
@@ -220,6 +273,9 @@ fn save_gif_optimized(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> 
     if w > u16::MAX as u32 || h > u16::MAX as u32 {
         bail!("GIF cannot be larger than 65535 px");
     }
+    let ncolors = (opts.gif_colors as usize).clamp(8, 255);
+    let t = ncolors as u8; // transparent index
+    let pal_entries = (ncolors + 1).next_power_of_two().max(2);
 
     // --- shared palette trained on a sample of every frame ---
     let total_px = wu * hu * frames.len();
@@ -240,9 +296,14 @@ fn save_gif_optimized(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> 
         sample.extend_from_slice(&[0, 0, 0, 255]);
     }
     let samplefac = ((opts.gif_speed.clamp(1, 30) + 2) / 3).max(1);
-    let nq = color_quant::NeuQuant::new(samplefac, 255, &sample);
-    let mut palette = nq.color_map_rgb();
-    palette.resize(256 * 3, 0);
+    let nq = color_quant::NeuQuant::new(samplefac, ncolors, &sample);
+    let pal_rgb = nq.color_map_rgb();
+    let pal: Vec<[i32; 3]> = pal_rgb
+        .chunks(3)
+        .map(|c| [c[0] as i32, c[1] as i32, c[2] as i32])
+        .collect();
+    let mut palette = pal_rgb.clone();
+    palette.resize(pal_entries * 3, 0);
 
     // --- map every frame to palette indices (parallel) ---
     let indexed: Vec<Vec<u8>> = frames
@@ -256,7 +317,7 @@ fn save_gif_optimized(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> 
                     Some((k, i)) if k == key => i,
                     _ => {
                         let i = if key[3] < 128 {
-                            TRANSPARENT
+                            t
                         } else {
                             nq.index_of(&[key[0], key[1], key[2], 255]) as u8
                         };
@@ -279,7 +340,7 @@ fn save_gif_optimized(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> 
                 && indexed[i - 1]
                     .iter()
                     .zip(&indexed[i])
-                    .any(|(&a, &b)| a != TRANSPARENT && b == TRANSPARENT)
+                    .any(|(&a, &b)| a != t && b == t)
         })
         .collect();
 
@@ -287,10 +348,33 @@ fn save_gif_optimized(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> 
     let mut enc = gif::Encoder::new(file, w as u16, h as u16, &palette)?;
     enc.set_repeat(gif_repeat(opts.loops))?;
 
-    let mut canvas = vec![TRANSPARENT; wu * hu];
+    let l2 = (opts.gif_lossy.min(100) as i32).pow(2);
+    let mut canvas = vec![t; wu * hu];
     for i in 0..n {
-        let cur = &indexed[i];
         let clear_next = i + 1 < n && needs_clear[i + 1];
+
+        // Lossy: keep the previous pixel when the new colour is close enough to it.
+        let eff: Vec<u8> = if l2 == 0 {
+            indexed[i].clone()
+        } else {
+            indexed[i]
+                .iter()
+                .zip(&canvas)
+                .map(|(&c, &o)| {
+                    if c == t || o == t || c == o {
+                        return c;
+                    }
+                    let (a, b) = (pal[c as usize], pal[o as usize]);
+                    let d = (a[0] - b[0]).pow(2) + (a[1] - b[1]).pow(2) + (a[2] - b[2]).pow(2);
+                    if d <= l2 {
+                        o
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        let cur = &eff;
 
         // bounding box of changed pixels
         let (mut x0, mut y0, mut x1, mut y1) = (wu, hu, 0usize, 0usize);
@@ -319,7 +403,7 @@ fn save_gif_optimized(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> 
         for y in ry..ry + rh {
             for x in rx..rx + rw {
                 let p = y * wu + x;
-                buf.push(if cur[p] == canvas[p] { TRANSPARENT } else { cur[p] });
+                buf.push(if cur[p] == canvas[p] { t } else { cur[p] });
             }
         }
 
@@ -334,14 +418,14 @@ fn save_gif_optimized(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> 
             } else {
                 gif::DisposalMethod::Keep
             },
-            transparent: Some(TRANSPARENT),
+            transparent: Some(t),
             buffer: std::borrow::Cow::Owned(buf),
             ..gif::Frame::default()
         };
         enc.write_frame(&frame)?;
 
         if clear_next {
-            canvas.iter_mut().for_each(|c| *c = TRANSPARENT);
+            canvas.iter_mut().for_each(|c| *c = t);
         } else {
             canvas.copy_from_slice(cur);
         }
@@ -357,7 +441,11 @@ fn save_apng(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> Result<()
     let mut enc = png::Encoder::new(file, w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Best);
+    enc.set_compression(match opts.apng_level {
+        ApngLevel::Fast => png::Compression::Fast,
+        ApngLevel::Balanced => png::Compression::Default,
+        ApngLevel::Best => png::Compression::Best,
+    });
     enc.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
     enc.set_animated(frames.len() as u32, opts.loops as u32)?;
     let mut writer = enc.write_header()?;
@@ -420,7 +508,7 @@ fn save_webp(path: &Path, frames: &[AnimFrame], opts: &SaveOptions) -> Result<()
         encoding_config: Some(EncodingConfig {
             encoding_type,
             quality: opts.webp_quality.clamp(0.0, 100.0),
-            method: 4,
+            method: opts.webp_method.min(6) as usize,
         }),
         ..Default::default()
     };
@@ -558,5 +646,108 @@ mod tests {
             let full: usize = 96 * 64 * 4 * src.len();
             assert!((std::fs::metadata(&p).unwrap().len() as usize) < full / 8);
         }
+    }
+
+    /// Static background with per-frame pseudo-random noise of +-3, plus a moving sprite.
+    fn noisy() -> Vec<AnimFrame> {
+        let mut seed = 12345u32;
+        (0..16u32)
+            .map(|i| {
+                let img = RgbaImage::from_fn(96, 64, |x, y| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let n = ((seed >> 24) % 7) as i32 - 3;
+                    let sx = 4 + i * 4;
+                    if x >= sx && x < sx + 10 && y >= 20 && y < 30 {
+                        image::Rgba([220, 30, 30, 255])
+                    } else {
+                        let c = |v: i32| (v + n).clamp(0, 255) as u8;
+                        image::Rgba([c(60), c(120), c(200), 255])
+                    }
+                });
+                AnimFrame::new(img, 40)
+            })
+            .collect()
+    }
+
+    fn size_of(p: &std::path::Path) -> u64 {
+        std::fs::metadata(p).unwrap().len()
+    }
+
+    #[test]
+    fn gif_lossy_and_colors_shrink_files() {
+        let src = noisy();
+        let exact = tmp("n_exact.gif");
+        let lossy = tmp("n_lossy.gif");
+        let few = tmp("n_few.gif");
+        save(&exact, &src, &SaveOptions { gif_lossy: 0, ..Default::default() }).unwrap();
+        save(&lossy, &src, &SaveOptions { gif_lossy: 20, ..Default::default() }).unwrap();
+        save(&few, &src, &SaveOptions { gif_colors: 16, gif_lossy: 0, ..Default::default() }).unwrap();
+        let (e, l, f) = (size_of(&exact), size_of(&lossy), size_of(&few));
+        println!("exact {e}  lossy {l}  16 colours {f}");
+        assert!(l * 2 < e, "lossy ({l}) should be much smaller than exact ({e})");
+        assert!(f < e, "16 colours ({f}) should be smaller than 255 ({e})");
+        // lossy output must still look like the source
+        let back = load(&lossy).unwrap();
+        assert_eq!(back.len(), src.len());
+        for (a, b) in src.iter().zip(&back) {
+            for (pa, pb) in a.img.pixels().zip(b.img.pixels()) {
+                for c in 0..3 {
+                    assert!((pa[c] as i32 - pb[c] as i32).abs() <= 40, "lossy drifted too far");
+                }
+            }
+        }
+        // tiny palettes must still decode
+        assert_eq!(load(&few).unwrap().len(), src.len());
+    }
+
+    #[test]
+    fn gif_classic_mode_still_works() {
+        let src = sprite(false);
+        let p = tmp("classic.gif");
+        save(&p, &src, &SaveOptions { gif_optimize: false, ..Default::default() }).unwrap();
+        assert_same(&src, &load(&p).unwrap(), 12, "classic");
+    }
+
+    #[test]
+    fn apng_levels_roundtrip_and_order() {
+        let src = noisy();
+        let mut sizes = vec![];
+        for lvl in ApngLevel::ALL {
+            let p = tmp(&format!("lvl{:?}.png", lvl));
+            save(&p, &src, &SaveOptions { format: Format::Apng, apng_level: lvl, ..Default::default() }).unwrap();
+            let back = load(&p).unwrap();
+            for (a, b) in src.iter().zip(&back) {
+                assert_eq!(a.img.as_raw(), b.img.as_raw());
+            }
+            sizes.push(size_of(&p));
+        }
+        println!("apng fast/balanced/best: {sizes:?}");
+        assert!(sizes[2] <= sizes[0], "Best should not be bigger than Fast");
+    }
+
+    #[test]
+    fn webp_effort_levels_work() {
+        let src = noisy();
+        for m in [0u8, 6] {
+            let p = tmp(&format!("m{m}.webp"));
+            save(&p, &src, &SaveOptions { format: Format::WebP, webp_method: m, ..Default::default() }).unwrap();
+            assert_eq!(load(&p).unwrap().len(), src.len());
+        }
+    }
+
+    #[test]
+    fn single_frame_export_formats() {
+        let src = sprite(true);
+        let img = &src[3].img;
+        for ext in ["png", "webp", "gif", "jpg"] {
+            let p = tmp(&format!("still.{ext}"));
+            let len = save_still(&p, img).unwrap();
+            assert!(len > 0, "{ext}");
+            let back = image::open(&p).unwrap();
+            assert_eq!((back.width(), back.height()), (96, 64), "{ext}");
+        }
+        // png keeps the pixels exactly, including transparency
+        let back = image::open(tmp("still.png")).unwrap().to_rgba8();
+        assert_eq!(back.as_raw(), img.as_raw());
     }
 }
