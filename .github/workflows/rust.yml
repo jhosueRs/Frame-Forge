@@ -12,12 +12,17 @@ env:
 jobs:
   windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: frame-forge
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frame-forge
 
       - name: Test
         run: cargo test --release
@@ -35,11 +40,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: frameforge-windows-x86_64
-          path: frameforge-windows-x86_64.zip
+          path: frame-forge/frameforge-windows-x86_64.zip
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: frameforge-windows-x86_64.zip
+          files: frame-forge/frameforge-windows-x86_64.zip
           generate_release_notes: true
