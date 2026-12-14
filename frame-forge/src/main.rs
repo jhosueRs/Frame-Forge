@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 mod codec;
 mod ops;
 
@@ -1203,6 +1205,11 @@ impl App {
                             .clamping(egui::SliderClamping::Always),
                     )
                     .on_hover_text("1 = best colours / slowest, 30 = fastest / roughest");
+                    ui.checkbox(&mut self.export.gif_optimize, "Optimize size")
+                        .on_hover_text(
+                            "Stores only the changed area of each frame and shares one palette. \
+                             Typically 5–30× smaller. Untick for per-frame palettes (best colours, huge files).",
+                        );
                     ui.label("GIF is limited to 256 colours and 1-bit transparency.");
                 }
                 Format::Apng => {
